@@ -1,0 +1,176 @@
+pragma language_version >= 0.14.0;
+
+import CompactStandardLibrary;
+
+// ── Lifecycle enum ────────────────────────────────────────────────────────────
+enum TokenState {
+  UNINITIALIZED, // Deployed but not yet initialized — all minting blocked
+  ACTIVE,        // Minting enabled
+  PAUSED         // Minting temporarily suspended
+}
+
+// ── Public ledger ─────────────────────────────────────────────────────────────
+// All fields are visible on-chain.
+// Authority privacy is maintained through a ZK commitment (owner + nonce)
+// rather than storing the raw secret key.
+export ledger state:      TokenState;       // Lifecycle state
+export ledger name:       Opaque<"string">; // Token name   e.g. "Midnight Token"
+export ledger symbol:     Opaque<"string">; // Ticker       e.g. "MNTT"
+export ledger decimals:   Uint<8>;          // Decimal precision e.g. 18
+export ledger domain_sep: Bytes<32>;        // Domain separator — combined with the contract
+                                            // address it uniquely identifies this token type
+export ledger owner:      Bytes<32>;        // ZK commitment to the mint-authority identity
+export ledger nonce:      Bytes<32>;        // Rotated on every operation to prevent commitment replay
+
+// ── Private witness ───────────────────────────────────────────────────────────
+// Returns the caller's secret key. Never revealed on-chain.
+witness localSecretKey(): Bytes<32>;
+
+// ── Pure circuit: owner commitment ───────────────────────────────────────────
+// Derives the on-chain commitment from (sk, nonce).
+// Deterministic and verifiable without revealing sk.
+export pure circuit ownerCommitment(sk: Bytes<32>, n: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<3, Bytes<32>>>(
+    [pad(32, "midnight:token:owner:"), n, sk]
+  );
+}
+
+// ── Internal: verify authority and rotate nonce ───────────────────────────────
+// Reconstructs the expected commitment from the caller's witness key + current
+// nonce, asserts it matches the on-chain owner, then rotates both nonce and
+// owner commitment to prevent replay.
+circuit verifyAndRotate(): [] {
+  const sk    = localSecretKey();
+  const proof = ownerCommitment(sk, nonce);
+  assert(disclose(proof) == owner, "Caller is not the mint authority");
+  const new_nonce = persistentHash<Vector<2, Bytes<32>>>([nonce, sk]);
+  nonce = disclose(new_nonce);
+  owner = disclose(ownerCommitment(sk, new_nonce));
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// CIRCUITS
+// ═════════════════════════════════════════════════════════════════════════════
+
+// ── initialize ────────────────────────────────────────────────────────────────
+// Sets token metadata and designates the deployer as the mint authority.
+// Can only be called once (when state == UNINITIALIZED).
+//
+// token_domain_sep — a 32-byte value you choose; combined with the contract
+//                    address it determines the unique token type.
+export circuit initialize(
+  token_name:       Opaque<"string">,
+  token_symbol:     Opaque<"string">,
+  token_decimals:   Uint<8>,
+  token_domain_sep: Bytes<32>
+): [] {
+  assert(state == TokenState.UNINITIALIZED, "Already initialized");
+  const sk         = localSecretKey();
+  const init_nonce = pad(32, "midnight:token:genesis:");
+  name       = disclose(token_name);
+  symbol     = disclose(token_symbol);
+  decimals   = disclose(token_decimals);
+  domain_sep = disclose(token_domain_sep);
+  nonce      = disclose(init_nonce);
+  owner      = disclose(ownerCommitment(sk, init_nonce));
+  state      = TokenState.ACTIVE;
+}
+
+// ── mintToSelf ────────────────────────────────────────────────────────────────
+// Mints `value` shielded tokens into the contract's own shielded balance.
+// Only the mint authority can call this.
+//
+// value      — number of tokens to mint
+// mint_nonce — unique 32-byte nonce (caller's responsibility to ensure uniqueness)
+export circuit mintToSelf(value: Uint<64>, mint_nonce: Bytes<32>): ShieldedCoinInfo {
+  assert(state == TokenState.ACTIVE, "Minting not active");
+  verifyAndRotate();
+  return mintShieldedToken(
+    domain_sep,
+    disclose(value),
+    disclose(mint_nonce),
+    right<ZswapCoinPublicKey, ContractAddress>(kernel.self())
+  );
+}
+
+// ── mintToUser ────────────────────────────────────────────────────────────────
+// Mints `value` shielded tokens directly into a user's shielded wallet.
+// Only the mint authority can call this.
+//
+// value      — number of tokens to mint
+// mint_nonce — unique 32-byte nonce
+// recipient  — the recipient's ZswapCoinPublicKey
+export circuit mintToUser(
+  value:      Uint<64>,
+  mint_nonce: Bytes<32>,
+  recipient:  ZswapCoinPublicKey
+): ShieldedCoinInfo {
+  assert(state == TokenState.ACTIVE, "Minting not active");
+  verifyAndRotate();
+  return mintShieldedToken(
+    domain_sep,
+    disclose(value),
+    disclose(mint_nonce),
+    left<ZswapCoinPublicKey, ContractAddress>(disclose(recipient))
+  );
+}
+
+// ── mintAndSend ───────────────────────────────────────────────────────────────
+// Atomically mints tokens into the contract and forwards send_value to a recipient.
+//
+// mint_value — number of tokens to mint
+// mint_nonce — unique nonce for the mint operation
+// recipient  — destination ZswapCoinPublicKey
+// send_value — amount to forward (Uint<128> to match sendShielded API)
+export circuit mintAndSend(
+  mint_value: Uint<64>,
+  mint_nonce: Bytes<32>,
+  recipient:  ZswapCoinPublicKey,
+  send_value: Uint<128>
+): ShieldedSendResult {
+  assert(state == TokenState.ACTIVE, "Minting not active");
+  verifyAndRotate();
+  const coin = mintShieldedToken(
+    domain_sep,
+    disclose(mint_value),
+    disclose(mint_nonce),
+    right<ZswapCoinPublicKey, ContractAddress>(kernel.self())
+  );
+  const qualified = QualifiedShieldedCoinInfo {
+    nonce:    coin.nonce,
+    color:    coin.color,
+    value:    coin.value,
+    mt_index: 0 as Uint<64>
+  };
+  return sendShielded(
+    qualified,
+    left<ZswapCoinPublicKey, ContractAddress>(disclose(recipient)),
+    disclose(send_value)
+  );
+}
+
+// ── transferAuthority ─────────────────────────────────────────────────────────
+// Hands the mint authority to a new ZK commitment + nonce pair.
+// The new authority must compute their (new_owner, new_nonce) off-chain.
+export circuit transferAuthority(new_owner: Bytes<32>, new_nonce: Bytes<32>): [] {
+  assert(state == TokenState.ACTIVE, "Token not active");
+  verifyAndRotate();
+  owner = disclose(new_owner);
+  nonce = disclose(new_nonce);
+}
+
+// ── pause ─────────────────────────────────────────────────────────────────────
+// Suspends all minting. Only the mint authority can pause.
+export circuit pause(): [] {
+  assert(state == TokenState.ACTIVE, "Token not active");
+  verifyAndRotate();
+  state = TokenState.PAUSED;
+}
+
+// ── unpause ───────────────────────────────────────────────────────────────────
+// Resumes minting after a pause. Only the mint authority can unpause.
+export circuit unpause(): [] {
+  assert(state == TokenState.PAUSED, "Minting not paused");
+  verifyAndRotate();
+  state = TokenState.ACTIVE;
+}
